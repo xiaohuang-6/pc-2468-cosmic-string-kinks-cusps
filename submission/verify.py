@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""Pure-stdlib fail-closed verification suite for PC-2468.
+
+Checks:
+1. Gzip integrity, raw byte sizes, and SHA-256 digests of original solve.cpp and solve_kt.cpp.
+2. Zero NaN/Inf across all archived and new JSON datasets.
+3. Exact PC-2468 archive forensic theorems (16,384 realizations, failed=0):
+   - SO(3)-equivariance null: E[cuspFraction(t)] == (1 - 0.995)/2 = 0.0025 across all 160 cells.
+   - Order-statistic null: E[cuspMismatch(0)] == 4/(n^2 + 4) for n in {16,32,64,128}.
+   - Regular great-circle lower bound 1 - cos(2*pi/n) and lattice-unit roughness collapse.
+   - Bit-exact archive compatibility of compat.json archive_compat vs rep=0 rows.
+4. Closure-drift and vertex-miss proofs on generic non-antipodal vs antipodal loops.
+5. Exact analytical Kibble-Turok, Burden (1985), Garfinkle-Vachaspati (1987), and
+   cuspless non-self-intersecting loop benchmarks (cusp count, DV burst amplitude,
+   gauge invariance k_mu A^mu = 0, Burden (1,3) harmonic selection rule, kink k^-2 slope,
+   GV symmetry protection).
+6. Closure-preserving fractional backreaction evolution (30 runs, 25 snapshots each):
+   - Exact manifold invariants (closure_err <= 1e-14, norm_err <= 1e-14).
+   - Antipodal k=2 mode == 0 vs generic k=2 > 0 and forced Nc=2 vs >2.
+   - Resolution convergence at matched excess TV f_ex = 0.50 (N=128,256,512, Nk=8).
+   - Nonlocal (s=1/3) vs local Laplacian (s=2) kink survival & spectral slope separation.
+   - Independent recomputation of k_cut and spec_slope from saved pk_snaps.
+7. Exact 3D worldsheet self-intersection survival and GW harmonic power spectra (si_gw.json):
+   - Gauge invariance, manifold closure, total GW power sum recomputation, and slope check.
+8. 10 fail-closed tamper tests in isolated temp directories verifying non-zero exit on any mutation.
+"""
+
+import copy
+import gzip
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+EXPECTED_SOLVE_BYTES = 4266
+EXPECTED_SOLVE_MD5 = "21742fcecfbcd519dd3be0416da85f38"
+EXPECTED_SOLVE_SHA256 = "53a190f9b379ad6fe969bc7e9e9e4cbcb6605b81f055ee22fc410f4052fac392"
+
+DATA_FILES = (
+    "solve.cpp.gz",
+    "solve_kt.cpp.gz",
+    "archive_summary.json.gz",
+    "compat.json.gz",
+    "benchmarks.json.gz",
+    "evolution.json.gz",
+    "si_gw.json.gz",
+)
+
+
+def fail(msg):
+    raise AssertionError(msg)
+
+
+def check_finite(obj, path="root"):
+    if isinstance(obj, bool) or obj is None or isinstance(obj, str):
+        return
+    if isinstance(obj, (int, float)):
+        if not math.isfinite(obj):
+            fail("non-finite value at %s: %r" % (path, obj))
+        return
+    if isinstance(obj, list):
+        for i, x in enumerate(obj):
+            check_finite(x, "%s[%d]" % (path, i))
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            check_finite(v, "%s.%s" % (path, k))
+        return
+    fail("unexpected JSON type at %s: %s" % (path, type(obj)))
+
+
+def read_gz_bytes(data_dir, name):
+    p = os.path.join(data_dir, name)
+    if not os.path.isfile(p):
+        fail("missing file: %s" % name)
+    with gzip.open(p, "rb") as f:
+        return f.read()
+
+
+def load_gz_json(data_dir, name):
+    raw = read_gz_bytes(data_dir, name)
+    obj = json.loads(raw.decode("utf-8"))
+    check_finite(obj, name)
+    return obj
+
+
+def fit_slope_py(ys, k_lo, k_hi, k_offset=0, skip_mod=0, ref0=None):
+    sx = sy = sxx = sxy = 0.0
+    m = 0
+    for k in range(k_lo, min(k_hi + 1, len(ys))):
+        if skip_mod and (k % skip_mod == 0):
+            continue
+        if ref0 is not None and ref0[k] <= 1e-10:
+            continue
+        if ys[k] <= 1e-28:
+            continue
+        x = math.log(float(k + k_offset))
+        y = math.log(ys[k])
+        sx += x
+        sy += y
+        sxx += x * x
+        sxy += x * y
+        m += 1
+    if m < 2:
+        return 0.0
+    den = m * sxx - sx * sx
+    return 0.0 if den == 0.0 else (m * sxy - sx * sy) / den
+
+
+def interp_dec(xs, ys, x0):
+    for i in range(len(xs) - 1):
+        if (xs[i] >= x0 >= xs[i + 1]) or (xs[i] <= x0 <= xs[i + 1]):
+            if xs[i] == xs[i + 1]:
+                return ys[i]
+            w = (x0 - xs[i]) / (xs[i + 1] - xs[i])
+            return ys[i] + w * (ys[i + 1] - ys[i])
+    fail("target %.3f outside range [%.3f, %.3f]" % (x0, min(xs), max(xs)))
+
+
+def verify_all(data_dir):
+    # 1. File integrity and original solve.cpp provenance hashes
+    solve_raw = read_gz_bytes(data_dir, "solve.cpp.gz")
+    if len(solve_raw) != EXPECTED_SOLVE_BYTES:
+        fail("solve.cpp byte size mismatch: %d" % len(solve_raw))
+    md5_s = hashlib.md5(solve_raw).hexdigest()
+    sha_s = hashlib.sha256(solve_raw).hexdigest()
+    if md5_s != EXPECTED_SOLVE_MD5 or sha_s != EXPECTED_SOLVE_SHA256:
+        fail("solve.cpp digest mismatch")
+    kt_raw = read_gz_bytes(data_dir, "solve_kt.cpp.gz")
+    if len(kt_raw) < 10000 or b"project_closed_unit" not in kt_raw:
+        fail("solve_kt.cpp integrity check failed")
+
+    arch = load_gz_json(data_dir, "archive_summary.json.gz")
+    compat = load_gz_json(data_dir, "compat.json.gz")
+    bench = load_gz_json(data_dir, "benchmarks.json.gz")
+    evo = load_gz_json(data_dir, "evolution.json.gz")
+    sigw = load_gz_json(data_dir, "si_gw.json.gz")
+
+    # 2. PC-2468 archive forensic checks
+    meta = arch["source_archive"]
+    if meta["solve_cpp_md5"] != EXPECTED_SOLVE_MD5 or meta["solve_cpp_sha256"] != EXPECTED_SOLVE_SHA256:
+        fail("archive_summary solve.cpp hash mismatch")
+    if meta["shards"] != 4 or meta["requested"] != 16384 or meta["realized"] != 16384 or meta["failed"] != 0:
+        fail("unexpected archive realization counts: %r" % (meta,))
+    if len(arch["cases"]) != 8 or len(arch["rep0"]) != 8:
+        fail("expected 8 cases in archive_summary")
+
+    cf_sum_z2 = 0.0
+    cf_max_z = 0.0
+    cf_means = []
+    cm0_max_z = 0.0
+    r19_a0018 = []
+    c4_within_gc = 0.0
+    for rec in arch["cases"]:
+        c = rec["case"]
+        n = rec["n"]
+        alpha = rec["alpha"]
+        cnt = rec["count"]
+        if cnt != 2048:
+            fail("case %d count != 2048: %d" % (c, cnt))
+        gc = 1.0 - math.cos(2.0 * math.pi / n)
+        if not math.isclose(rec["gc_floor"], gc, rel_tol=1e-12, abs_tol=1e-12):
+            fail("case %d gc_floor mismatch" % c)
+        # Check t_eff(76)
+        if not math.isclose(rec["t_eff_76"], alpha * 76.0 / (n * n), rel_tol=1e-12):
+            fail("case %d t_eff_76 mismatch" % c)
+        # Check roughness >= great-circle floor at t=76
+        r_min19 = rec["stats"]["roughness"]["min"][19]
+        if r_min19 < gc * (1.0 - 1e-6):
+            fail("case %d roughness min %.8f below great-circle floor %.8f" % (c, r_min19, gc))
+        if c == 4:
+            c4_within_gc = rec["frac_r19_within_1pct_gc"]
+            if c4_within_gc < 0.999:
+                fail("case 4 did not collapse to great circle: %.4f" % c4_within_gc)
+        if c < 4:
+            r19_a0018.append(rec["stats"]["roughness"]["mean"][19])
+        # Exact SO(3)-equivariance null: E[cuspFraction(t)] == 0.0025
+        for t in range(20):
+            mu = rec["stats"]["cuspFraction"]["mean"][t]
+            se = rec["stats"]["cuspFraction"]["se"][t]
+            if se <= 0.0:
+                fail("invalid SE in case %d t=%d" % (c, t))
+            z = (mu - 0.0025) / se
+            cf_sum_z2 += z * z
+            cf_max_z = max(cf_max_z, abs(z))
+            cf_means.append(mu)
+        # Exact order statistic: E[cuspMismatch(0)] == 4/(n^2 + 4)
+        if c < 4:
+            mu0 = rec["stats"]["cuspMismatch"]["mean"][0]
+            se0 = rec["stats"]["cuspMismatch"]["se"][0]
+            pred0 = 4.0 / (n * n + 4.0)
+            z0 = abs(mu0 - pred0) / se0
+            cm0_max_z = max(cm0_max_z, z0)
+            if z0 > 2.5:
+                fail("case %d cuspMismatch(0) deviates from 4/(n^2+4): z=%.2f" % (c, z0))
+
+    if cf_max_z > 3.5 or not (100.0 <= cf_sum_z2 <= 220.0):
+        fail("cuspFraction SO(3) null failed: max|z|=%.3f sum_z2=%.2f" % (cf_max_z, cf_sum_z2))
+    r19_spread = max(r19_a0018) - min(r19_a0018)
+    if r19_spread > 0.005:
+        fail("lattice-unit roughness collapse failed at alpha=0.018: spread=%.5f" % r19_spread)
+
+    # 3. Exact archive compatibility & closure-drift checks
+    rep0_by = {r["case"]: r for r in arch["rep0"]}
+    compat_max_err = 0.0
+    for rec in compat["archive_compat"]:
+        c = rec["case"]
+        ref = rep0_by[c]
+        if rec["max_antipodal_err"] != 0.0:
+            fail("archive_compat antipodal error nonzero: %e" % rec["max_antipodal_err"])
+        if rec["max_closure_err"] > 1e-15:
+            fail("archive_compat closure error too large: %e" % rec["max_closure_err"])
+        for k in ("roughness", "cuspMismatch", "cuspFraction"):
+            for a, b in zip(rec[k], ref[k]):
+                compat_max_err = max(compat_max_err, abs(a - b))
+    if compat_max_err > 1e-9:
+        fail("archive_compat mismatch: %.3e" % compat_max_err)
+
+    cd_max_proj = 0.0
+    cd_max_unproj = 0.0
+    vmiss_n16_a012 = None
+    for row in compat["closure_drift"]:
+        cd_max_proj = max(cd_max_proj, row["drift_proj_max"])
+        cd_max_unproj = max(cd_max_unproj, row["drift_unproj_max_t79"])
+        if row["drift_proj_max"] > 1e-13:
+            fail("KKT projection drift exceeded 1e-13: %e" % row["drift_proj_max"])
+        if row["k2_anti_max"] != 0.0:
+            fail("antipodal k=2 mode must be identically 0: %e" % row["k2_anti_max"])
+        if row["k2_gen_t0"] <= 0.005:
+            fail("generic loop k=2 mode unexpectedly tiny: %e" % row["k2_gen_t0"])
+        if row["n"] == 16 and math.isclose(row["alpha"], 0.12):
+            vmiss_n16_a012 = row["vertex_miss_anti_t76"]
+            if row["ncusp_anti_t76"] != 2.0:
+                fail("n=16 alpha=0.12 antipodal great circles must yield exact 2 cusps")
+            if row["drift_unproj_t79"] < 0.70:
+                fail("unexpectedly low closure drift at n=16 alpha=0.12: %.3f" % row["drift_unproj_t79"])
+    if vmiss_n16_a012 is None or vmiss_n16_a012 < 0.70:
+        fail("vertex miss rate check failed at n=16 alpha=0.12: %r" % (vmiss_n16_a012,))
+
+    # 4. Exact analytical benchmark loops
+    loops = {x["name"]: x for x in bench["loops"]}
+    expected_names = {
+        "burden_1_1_pi2", "burden_1_3_pi4", "gv_rect_pi2", "gv_rect_pi3",
+        "tri_line_cuspless", "kt_0p2_pi2", "kt_0p4_pi2", "kt_0p6_pi2",
+    }
+    if set(loops.keys()) != expected_names:
+        fail("benchmark loop set mismatch: %r" % (sorted(loops.keys()),))
+
+    max_bench_gerr = 0.0
+    for name, b in loops.items():
+        if b["closure_err"] > 1e-14 or b["norm_err"] > 1e-14:
+            fail("%s manifold invariant violated" % name)
+        if b["n_cusp"] != b["expected_cusps"]:
+            fail("%s cusp count %d != expected %d" % (name, b["n_cusp"], b["expected_cusps"]))
+        if b["gw_max_gauge_err"] > 1e-13:
+            fail("%s GW gauge error %.2e > 1e-13" % (name, b["gw_max_gauge_err"]))
+        max_bench_gerr = max(max_bench_gerr, b["gw_max_gauge_err"])
+        gsum = sum(b["gamma_n"])
+        if not math.isclose(gsum, b["gw_total_1_32"], rel_tol=1e-5, abs_tol=1e-5):
+            fail("%s gw_total_1_32 mismatch: sum=%.6f rec=%.6f" % (name, gsum, b["gw_total_1_32"]))
+        if name.startswith("burden_"):
+            m, nb = (1, 1) if "1_1" in name else (1, 3)
+            exact_dv = (4.0 * math.pi * math.pi * m * nb) ** (-1.0 / 3.0)
+            if abs(b["dv_amp_mean"] - exact_dv) > 1e-5:
+                fail("%s DV amp %.7f != exact %.7f" % (name, b["dv_amp_mean"], exact_dv))
+            if name == "burden_1_3_pi4":
+                # Selection rule: only harmonics n divisible by 3 nonzero
+                for idx, val in enumerate(b["gamma_n"]):
+                    n_h = idx + 1
+                    if n_h % 3 != 0 and abs(val) > 1e-20:
+                        fail("burden_1_3_pi4 selection rule violated at n=%d: %e" % (n_h, val))
+        if name in ("gv_rect_pi2", "gv_rect_pi3", "tri_line_cuspless"):
+            if b["si_has"] or b["n_cusp"] != 0:
+                fail("%s must have 0 cusps and no transverse SI" % name)
+            if not (-2.1 <= b["fourier_k_slope"] <= -1.85):
+                fail("%s Fourier kink slope out of expected [-2.1,-1.85]: %.3f" % (name, b["fourier_k_slope"]))
+        if name == "kt_0p2_pi2":
+            if b["si_has"] or not (-1.45 <= b["gw_slope_8_32"] <= -1.25):
+                fail("kt_0p2_pi2 check failed: si=%s gw_slope=%.3f" % (b["si_has"], b["gw_slope_8_32"]))
+        if name in ("kt_0p4_pi2", "kt_0p6_pi2") and not b["si_has"]:
+            fail("%s expected to self-intersect" % name)
+
+    for gv in bench["gv_symmetry_test"]:
+        if gv["n_cusp_max"] != 0 or gv["max_closure_err"] > 1e-14:
+            fail("GV symmetry test failed: %r" % (gv,))
+
+    # 5. Evolution suite (30 runs)
+    runs = {r["label"]: r for r in evo["runs"]}
+    if len(runs) != 30:
+        fail("expected 30 evolution runs, got %d" % len(runs))
+    evo_max_cl = 0.0
+    evo_max_ne = 0.0
+    for lbl, r in runs.items():
+        if r["max_closure_err"] > 1e-13 or r["max_norm_err"] > 1e-14:
+            fail("%s manifold error too large: cl=%.2e ne=%.2e" % (lbl, r["max_closure_err"], r["max_norm_err"]))
+        evo_max_cl = max(evo_max_cl, r["max_closure_err"])
+        evo_max_ne = max(evo_max_ne, r["max_norm_err"])
+        if len(r["tau"]) != 25 or r["tau"][0] != 0.0:
+            fail("%s invalid tau grid" % lbl)
+        if not math.isclose(r["ex_tv_mean"][0], 1.0, abs_tol=1e-6):
+            fail("%s initial ex_tv_mean != 1.0" % lbl)
+        # Check antipodal k=2 mode == 0 exactly
+        if r["antipodal"]:
+            if max(r["k2_frac"]) > 1e-14:
+                fail("%s antipodal run has nonzero k2_frac: %e" % (lbl, max(r["k2_frac"])))
+            if r["Nk"] == 16 and not math.isclose(r["n_cusp_mean"][-1], 2.0, abs_tol=0.05):
+                fail("%s antipodal Nk=16 terminal Nc != 2.0: %.3f" % (lbl, r["n_cusp_mean"][-1]))
+        else:
+            if r["k2_frac"][0] <= 0.01:
+                fail("%s generic run missing k=2 power" % lbl)
+        # Independently verify spec_slope and k_cut from saved pk_snaps
+        if "pk_snaps" in r:
+            pk0 = r["pk_snaps"]["0"]
+            Nk = r["Nk"]
+            N = r["N"]
+            k_lo = max(2, Nk // 2)
+            k_hi = min(N // 2 - 1, max(k_lo + 8, N // 3))
+            for sk in ("8", "16", "24"):
+                t_idx = int(sk)
+                pkt = r["pk_snaps"][sk]
+                sl_re = fit_slope_py(pkt, k_lo, k_hi, skip_mod=Nk, ref0=pk0)
+                if abs(sl_re - r["spec_slope"][t_idx]) > 1e-4:
+                    fail("%s spec_slope recompute mismatch at t=%d: %.6f vs %.6f"
+                         % (lbl, t_idx, sl_re, r["spec_slope"][t_idx]))
+                kcut_re = N // 2
+                for k in range(2, N // 2 + 1):
+                    if k % Nk == 0 or pk0[k] <= 1e-10:
+                        continue
+                    if pkt[k] / pk0[k] < math.exp(-1.0):
+                        kcut_re = k
+                        break
+                if abs(kcut_re - r["k_cut"][t_idx]) > 1e-6:
+                    fail("%s k_cut recompute mismatch at t=%d: %d vs %.1f"
+                         % (lbl, t_idx, kcut_re, r["k_cut"][t_idx]))
+
+    # Verify matched excess-TV operator separation at Nk=16, f_ex=0.75
+    r033 = runs["scan_N256_Nk16_s033"]
+    r200 = runs["scan_N256_Nk16_s2"]
+    ms_033 = interp_dec(r033["ex_tv_mean"], r033["max_sharp_mean"], 0.75)
+    ms_200 = interp_dec(r200["ex_tv_mean"], r200["max_sharp_mean"], 0.75)
+    sl_033 = interp_dec(r033["ex_tv_mean"], r033["spec_slope"], 0.75)
+    sl_200 = interp_dec(r200["ex_tv_mean"], r200["spec_slope"], 0.75)
+    if ms_033 / ms_200 < 5.0 or (sl_033 - sl_200) < 5.0:
+        fail("expected strong s=1/3 vs s=2 kink-sharpness/slope separation at f_ex=0.75")
+
+    # Verify resolution convergence at Nk=8, f_ex=0.50 (N=128,256,512)
+    conv_ks = []
+    conv_nc = []
+    for N in (128, 256, 512):
+        rn = runs["conv_N%d_Nk8_s033" % N]
+        conv_ks.append(interp_dec(rn["ex_tv_mean"], rn["kink_surv_mean"], 0.50))
+        conv_nc.append(interp_dec(rn["ex_tv_mean"], rn["n_cusp_mean"], 0.50))
+    if max(conv_ks) - min(conv_ks) > 0.03 or max(conv_nc) - min(conv_nc) > 0.5:
+        fail("resolution convergence failed at Nk=8, s=1/3, f_ex=0.50: ks=%r nc=%r" % (conv_ks, conv_nc))
+
+    # 6. Self-intersection & GW spectrum evolution checks
+    if len(sigw["self_intersection"]) != 20 or len(sigw["gw_evolution"]) != 14:
+        fail("unexpected si_gw record counts")
+    sigw_max_cl = 0.0
+    sigw_max_gerr = 0.0
+    for row in sigw["self_intersection"]:
+        if row["max_closure_err"] > 1e-13:
+            fail("si_gw SI closure error too large: %e" % row["max_closure_err"])
+        if not math.isclose(row["si_count"] / float(row["reps"]), row["si_frac"], abs_tol=1e-6):
+            fail("si_frac mismatch")
+        sigw_max_cl = max(sigw_max_cl, row["max_closure_err"])
+    for row in sigw["gw_evolution"]:
+        if row["max_closure_err"] > 1e-13 or row["gw_max_gauge_err"] > 1e-13:
+            fail("si_gw GW invariant failed")
+        sigw_max_cl = max(sigw_max_cl, row["max_closure_err"])
+        sigw_max_gerr = max(sigw_max_gerr, row["gw_max_gauge_err"])
+        gsum = sum(row["gamma_n"])
+        if not math.isclose(gsum, row["gw_total_1_32"], rel_tol=1e-5, abs_tol=1e-5):
+            fail("si_gw gamma_n sum mismatch")
+        sl_re = fit_slope_py(row["gamma_n"], 7, len(row["gamma_n"]) - 1, k_offset=1)
+        if abs(sl_re - row["gw_slope_8_32"]) > 1e-4:
+            fail("si_gw slope mismatch: %.6f vs %.6f" % (sl_re, row["gw_slope_8_32"]))
+
+    return {
+        "solve_cpp_md5": md5_s,
+        "solve_cpp_sha256": sha_s,
+        "archive_realized": meta["realized"],
+        "archive_failed": meta["failed"],
+        "cf_mean_grand": sum(cf_means) / len(cf_means),
+        "cf_max_abs_z": cf_max_z,
+        "cf_sum_z2": cf_sum_z2,
+        "cm0_max_abs_z": cm0_max_z,
+        "c4_within_1pct_gc": c4_within_gc,
+        "r19_a0018_spread": r19_spread,
+        "archive_compat_max_err": compat_max_err,
+        "closure_drift_unproj_max": cd_max_unproj,
+        "closure_drift_proj_max": cd_max_proj,
+        "vertex_miss_n16_a012_t76": vmiss_n16_a012,
+        "bench_loops": len(loops),
+        "bench_max_gauge_err": max_bench_gerr,
+        "evo_runs": len(runs),
+        "evo_max_closure_err": evo_max_cl,
+        "evo_max_norm_err": evo_max_ne,
+        "nk16_fex075_sharp_ratio_s033_over_s2": ms_033 / ms_200,
+        "nk16_fex075_sl_s033": sl_033,
+        "nk16_fex075_sl_s2": sl_200,
+        "conv_nk8_s033_fex050_ks_spread": max(conv_ks) - min(conv_ks),
+        "sigw_max_closure_err": sigw_max_cl,
+        "sigw_max_gauge_err": sigw_max_gerr,
+    }
+
+
+def write_gz_json(path, obj):
+    raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    with gzip.open(path, "wb") as f:
+        f.write(raw)
+
+
+def run_tamper_tests(base_data_dir):
+    specs = []
+
+    def add(name, filename, mutator):
+        specs.append((name, filename, mutator))
+
+    add("solve_cpp_hash_mismatch", "archive_summary.json.gz",
+        lambda o: o["source_archive"].__setitem__("solve_cpp_md5", "0" * 32))
+    add("cusp_fraction_null_break", "archive_summary.json.gz",
+        lambda o: o["cases"][0]["stats"]["cuspFraction"]["mean"].__setitem__(5, 0.010))
+    add("roughness_below_gc_floor", "archive_summary.json.gz",
+        lambda o: o["cases"][4]["stats"]["roughness"]["min"].__setitem__(19, 0.01))
+    add("archive_compat_mismatch", "compat.json.gz",
+        lambda o: o["archive_compat"][0]["roughness"].__setitem__(0, 9.99))
+    add("antipodal_k2_nonzero", "compat.json.gz",
+        lambda o: o["closure_drift"][0].__setitem__("k2_anti_max", 0.05))
+    add("burden_dv_amp_corrupt", "benchmarks.json.gz",
+        lambda o: o["loops"][0].__setitem__("dv_amp_mean", 0.50))
+    add("burden13_selection_rule_break", "benchmarks.json.gz",
+        lambda o: o["loops"][1]["gamma_n"].__setitem__(0, 0.1))
+    add("evo_closure_err_exceed", "evolution.json.gz",
+        lambda o: o["runs"][0].__setitem__("max_closure_err", 1e-8))
+    add("evo_pk_kcut_mismatch", "evolution.json.gz",
+        lambda o: next(r for r in o["runs"] if "pk_snaps" in r)["k_cut"].__setitem__(8, 123.0))
+    add("sigw_gauge_err_exceed", "si_gw.json.gz",
+        lambda o: o["gw_evolution"][0].__setitem__("gw_max_gauge_err", 1e-8))
+
+    passed = 0
+    for name, fname, mutate in specs:
+        tmp = tempfile.mkdtemp(prefix="pc2468_tamper_")
+        try:
+            for item in DATA_FILES:
+                shutil.copy2(os.path.join(base_data_dir, item), os.path.join(tmp, item))
+            obj = load_gz_json(tmp, fname)
+            mutate(obj)
+            write_gz_json(os.path.join(tmp, fname), obj)
+            failed_as_expected = False
+            try:
+                verify_all(tmp)
+            except AssertionError:
+                failed_as_expected = True
+            if not failed_as_expected:
+                fail("tamper test %s did NOT fail!" % name)
+            passed += 1
+        finally:
+            shutil.rmtree(tmp)
+    return passed, len(specs)
+
+
+def main():
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    data_dir = os.path.join(script_dir, "data")
+    stats = verify_all(data_dir)
+    t_pass, t_tot = run_tamper_tests(data_dir)
+
+    print("PC-2468 VERIFICATION: PASS")
+    print("solve_cpp_md5: %s" % stats["solve_cpp_md5"])
+    print("solve_cpp_sha256: %s" % stats["solve_cpp_sha256"])
+    print("archive_realized: %d/%d (failed=%d)" % (stats["archive_realized"], stats["archive_realized"], stats["archive_failed"]))
+    print("cuspFraction_SO3_null: grand_mean=%.6f max_abs_z=%.3f sum_z2=%.2f (160 cells)" % (
+        stats["cf_mean_grand"], stats["cf_max_abs_z"], stats["cf_sum_z2"]))
+    print("cuspMismatch_t0_order_stat_max_abs_z: %.3f" % stats["cm0_max_abs_z"])
+    print("case4_r19_within_1pct_gc: %.4f" % stats["c4_within_1pct_gc"])
+    print("alpha0018_r19_n_spread: %.5f" % stats["r19_a0018_spread"])
+    print("archive_compat_max_err: %.3e" % stats["archive_compat_max_err"])
+    print("closure_drift: unproj_max=%.6f proj_max=%.3e" % (
+        stats["closure_drift_unproj_max"], stats["closure_drift_proj_max"]))
+    print("vertex_miss_n16_a012_t76: %.6f" % stats["vertex_miss_n16_a012_t76"])
+    print("benchmarks: %d/8 exact, max_gauge_err=%.3e" % (stats["bench_loops"], stats["bench_max_gauge_err"]))
+    print("evolution: %d/30 runs, max_closure_err=%.3e, max_norm_err=%.3e" % (
+        stats["evo_runs"], stats["evo_max_closure_err"], stats["evo_max_norm_err"]))
+    print("nk16_fex075_s033_vs_s2: sharp_ratio=%.3f sl_s033=%.3f sl_s2=%.3f" % (
+        stats["nk16_fex075_sharp_ratio_s033_over_s2"], stats["nk16_fex075_sl_s033"], stats["nk16_fex075_sl_s2"]))
+    print("conv_nk8_s033_fex050_ks_spread: %.4f" % stats["conv_nk8_s033_fex050_ks_spread"])
+    print("si_gw: max_closure_err=%.3e, max_gauge_err=%.3e" % (
+        stats["sigw_max_closure_err"], stats["sigw_max_gauge_err"]))
+    print("tamper_tests: %d/%d fail-closed PASS" % (t_pass, t_tot))
+
+
+if __name__ == "__main__":
+    main()

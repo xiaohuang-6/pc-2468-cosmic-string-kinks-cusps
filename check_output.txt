@@ -1,0 +1,17 @@
+PC-2468 VERIFICATION: PASS
+solve_cpp_md5: 21742fcecfbcd519dd3be0416da85f38
+solve_cpp_sha256: 53a190f9b379ad6fe969bc7e9e9e4cbcb6605b81f055ee22fc410f4052fac392
+archive_realized: 16384/16384 (failed=0)
+cuspFraction_SO3_null: grand_mean=0.002511 max_abs_z=2.534 sum_z2=144.64 (160 cells)
+cuspMismatch_t0_order_stat_max_abs_z: 1.564
+case4_r19_within_1pct_gc: 1.0000
+alpha0018_r19_n_spread: 0.00153
+archive_compat_max_err: 0.000e+00
+closure_drift: unproj_max=0.987297 proj_max=9.999e-15
+vertex_miss_n16_a012_t76: 0.746094
+benchmarks: 8/8 exact, max_gauge_err=3.634e-15
+evolution: 30/30 runs, max_closure_err=9.999e-15, max_norm_err=3.331e-16
+nk16_fex075_s033_vs_s2: sharp_ratio=7.528 sl_s033=-2.671 sl_s2=-11.571
+conv_nk8_s033_fex050_ks_spread: 0.0128
+si_gw: max_closure_err=9.899e-15, max_gauge_err=6.148e-15
+tamper_tests: 10/10 fail-closed PASS
