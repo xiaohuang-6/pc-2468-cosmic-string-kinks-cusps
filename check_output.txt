@@ -3,7 +3,7 @@ solve_cpp_md5: 21742fcecfbcd519dd3be0416da85f38
 solve_cpp_sha256: 53a190f9b379ad6fe969bc7e9e9e4cbcb6605b81f055ee22fc410f4052fac392
 archive_realized: 16384/16384 (failed=0)
 cuspFraction_SO3_null: grand_mean=0.002511 max_abs_z=2.534 sum_z2=144.64 (160 cells)
-cuspMismatch_t0_order_stat_max_abs_z: 1.564
+cuspMismatch_t0_vs_mc_max_abs_z: 1.398 (mc excess vs 4/(n^2+4): n8=+2.34% n16=+1.00%)
 case4_r19_within_1pct_gc: 1.0000
 alpha0018_r19_n_spread: 0.00153
 archive_compat_max_err: 0.000e+00
@@ -13,11 +13,13 @@ benchmarks: 8/8 exact, max_gauge_err=3.634e-15
 evolution: 30/30 runs, max_closure_err=9.999e-15, max_norm_err=3.331e-16
 legacy_nk8_fex075_v025_km (N=128,256,512): 0.614 -> 0.377 -> 0.206
 conv_nk8_s033_fex050_ks_spread: 0.0128
-fixed_scale_conv: 24 rows, max_closure_err=9.992e-15, max_norm_err=3.331e-16
-fs_nk8_fex075_s033_km_p32 (N=128,256,512): 0.627, 0.623, 0.611 (v025: 0.627 -> 0.350 -> 0.148)
-fs_nk8_fex075_sl(4..24): s033=-2.80 (N=2048), s2=-7.45 (N=1024); max|p'|: 277.42 vs 26.17
-fs_nk16_fex075_s033_km_p64 (N=128,256,512): 0.580, 0.590, 0.558 (v025: 0.805 -> 0.590 -> 0.330)
-fs_nk16_fex075_sl(8..48): s033=-2.77 (N=2048), s2=-8.64 (N=1024); max|p'|(under-res s033): 668.09 vs 50.12
+fixed_scale_conv: 28 rows + 64 substep_conv + 8 bulk_step_check, max_closure_err=1.000e-14, max_norm_err=3.331e-16
+fs_nk8_fex075_s033_km_p32 (N=128,256,512): 0.628, 0.624, 0.616 (v025: 0.628 -> 0.352 -> 0.145; s2 P>=32: 0.000, 0.000, 0.000)
+fs_nk8_fex075_sl(4..24)_step_conv: s033=-2.80, s2=-11.97; max|p'|(N=2048): 287.58 vs 22.57 (12.74x)
+fs_nk16_fex075_s033_km_p64 (N=128,256,512): 0.586, 0.584, 0.567 (v025: 0.795 -> 0.584 -> 0.336; s2 P>=64: 0.000, 0.000, 0.000)
+fs_nk16_fex075_sl(8..48)_step_conv: s033=-2.77, s067=-3.57, s1=-5.30, s2=-13.93; max|p'|: 703.07(under-res)/ 156.69/ 82.22/ 43.44 (16.18x)
+fs_nk16_fex050_mp(N=2048)_step_conv: s033=143.75 vs s2=31.58 (4.55x)
+sigw_step_check (mult=1 vs 4): max_total_gamma_rel=1.61%, max_gauge_err=1.097e-14
 init_si_counts (idealized, no reconnection): Nk4_N64=16/32 Nk8_N64=32/32 Nk16_N64=32/32 Nk8_N128=16/16
 si_gw: max_closure_err=9.899e-15, max_gauge_err=6.148e-15
-tamper_tests: 12/12 fail-closed PASS
+tamper_tests: 16/16 fail-closed PASS

@@ -6,7 +6,7 @@ Checks:
 2. Zero NaN/Inf across all archived and new JSON datasets.
 3. Exact PC-2468 archive forensic theorems (16,384 realizations, failed=0):
    - SO(3)-equivariance null: E[cuspFraction(t)] == (1 - 0.995)/2 = 0.0025 across all 160 cells.
-   - Order-statistic null: E[cuspMismatch(0)] == 4/(n^2 + 4) for n in {16,32,64,128}.
+   - Pairwise-independent approximation vs direct MC true mean of cuspMismatch(0) (cm0_mc.json.gz).
    - Regular great-circle lower bound 1 - cos(2*pi/n) and lattice-unit roughness collapse.
    - Bit-exact archive compatibility of compat.json archive_compat vs rep=0 rows.
 4. Closure-drift and vertex-miss proofs on generic non-antipodal vs antipodal loops.
@@ -20,9 +20,12 @@ Checks:
    - Resolution convergence at matched excess TV f_ex = 0.50 (N=128,256,512, Nk=8).
    - Nonlocal (s=1/3) vs local Laplacian (s=2) kink survival & spectral slope separation.
    - Independent recomputation of k_cut and spec_slope from saved pk_snaps.
-7. Exact 3D worldsheet self-intersection survival and GW harmonic power spectra (si_gw.json):
-   - Gauge invariance, manifold closure, total GW power sum recomputation, and slope check.
-8. 10 fail-closed tamper tests in isolated temp directories verifying non-zero exit on any mutation.
+7. Fixed-physical-scale N- AND substep-convergence suite (fixed_scale_conv.json.gz, Rev 2):
+   - 28 step-converged rows + 64 substep_conv rows + 8 bulk_step_check rows.
+   - Independent recomputation of w, spec_slope_fixed, and k_cut on all 100 entries.
+8. Exact 3D worldsheet self-intersection survival, GW harmonic power spectra (si_gw.json.gz),
+   and step-size check (sigw_step_check.json.gz).
+9. 16 fail-closed tamper tests in isolated temp directories verifying non-zero exit on any mutation.
 """
 
 import copy
@@ -49,6 +52,8 @@ DATA_FILES = (
     "evolution.json.gz",
     "si_gw.json.gz",
     "fixed_scale_conv.json.gz",
+    "cm0_mc.json.gz",
+    "sigw_step_check.json.gz",
 )
 
 
@@ -141,6 +146,32 @@ def verify_all(data_dir):
     evo = load_gz_json(data_dir, "evolution.json.gz")
     sigw = load_gz_json(data_dir, "si_gw.json.gz")
     fs = load_gz_json(data_dir, "fixed_scale_conv.json.gz")
+    cm0 = load_gz_json(data_dir, "cm0_mc.json.gz")
+    sgchk = load_gz_json(data_dir, "sigw_step_check.json.gz")
+
+    # 1b. High-precision Monte Carlo true mean of cuspMismatch(0) (pairwise-independent 4/(n^2+4) is approximate)
+    if len(cm0["rows"]) != 9:
+        fail("expected 9 rows in cm0_mc.json, got %d" % len(cm0["rows"]))
+    cm0_by_n = {}
+    for row in cm0["rows"]:
+        n = row["n"]
+        m = n // 2
+        if row["m"] != m or row["samples"] < 100000:
+            fail("invalid cm0_mc row: %r" % (row,))
+        apx_exp = 4.0 / (n * n + 4.0)
+        if not math.isclose(row["approx_4_over_n2p4"], apx_exp, rel_tol=1e-9, abs_tol=1e-12):
+            fail("cm0_mc approx mismatch at n=%d" % n)
+        rel_exp = row["mean"] / apx_exp - 1.0
+        if not math.isclose(row["rel_excess"], rel_exp, rel_tol=1e-6, abs_tol=1e-7):
+            fail("cm0_mc rel_excess mismatch at n=%d" % n)
+        c_asym = 1.5 - 8.0 / (math.pi * math.pi)
+        if not math.isclose(row["asym_leading"], c_asym / (m * m), rel_tol=1e-7, abs_tol=1e-10):
+            fail("cm0_mc asym_leading mismatch at n=%d" % n)
+        cm0_by_n[n] = row
+    if not (0.018 <= cm0_by_n[8]["rel_excess"] <= 0.028):
+        fail("cm0_mc n=8 excess out of expected range: %.4f" % cm0_by_n[8]["rel_excess"])
+    if not (0.006 <= cm0_by_n[16]["rel_excess"] <= 0.014):
+        fail("cm0_mc n=16 excess out of expected range: %.4f" % cm0_by_n[16]["rel_excess"])
 
     # 2. PC-2468 archive forensic checks
     meta = arch["source_archive"]
@@ -190,15 +221,15 @@ def verify_all(data_dir):
             cf_sum_z2 += z * z
             cf_max_z = max(cf_max_z, abs(z))
             cf_means.append(mu)
-        # Exact order statistic: E[cuspMismatch(0)] == 4/(n^2 + 4)
+        # Pairwise-independent approximation 4/(n^2+4) vs direct MC true mean of cuspMismatch(0)
         if c < 4:
             mu0 = rec["stats"]["cuspMismatch"]["mean"][0]
             se0 = rec["stats"]["cuspMismatch"]["se"][0]
-            pred0 = 4.0 / (n * n + 4.0)
-            z0 = abs(mu0 - pred0) / se0
+            true0 = cm0_by_n[n]["mean"]
+            z0 = abs(mu0 - true0) / se0
             cm0_max_z = max(cm0_max_z, z0)
             if z0 > 2.5:
-                fail("case %d cuspMismatch(0) deviates from 4/(n^2+4): z=%.2f" % (c, z0))
+                fail("case %d cuspMismatch(0) deviates from MC true mean: z=%.2f" % (c, z0))
 
     if cf_max_z > 3.5 or not (100.0 <= cf_sum_z2 <= 220.0):
         fail("cuspFraction SO(3) null failed: max|z|=%.3f sum_z2=%.2f" % (cf_max_z, cf_sum_z2))
@@ -370,37 +401,55 @@ def verify_all(data_dir):
     if max(conv_ks) - min(conv_ks) > 0.03 or max(conv_nc) - min(conv_nc) > 0.5:
         fail("resolution convergence failed at Nk=8, s=1/3, f_ex=0.50: ks=%r nc=%r" % (conv_ks, conv_nc))
 
-    # 6. Fixed-physical-scale N-convergence suite (Revision 1)
+    # 6. Fixed-physical-scale N- AND substep-convergence suite (Revision 2)
     fs_rows = fs["rows"]
-    if len(fs_rows) != 24:
-        fail("expected 24 rows in fixed_scale_conv.json, got %d" % len(fs_rows))
+    fs_sub = fs["substep_conv"]
+    fs_bulk = fs["bulk_step_check"]
+    if len(fs_rows) != 28 or len(fs_sub) != 64 or len(fs_bulk) != 8:
+        fail("unexpected fixed_scale_conv counts: rows=%d sub=%d bulk=%d" % (
+            len(fs_rows), len(fs_sub), len(fs_bulk)))
     fs_max_cl = 0.0
     fs_max_ne = 0.0
     fs_map = {}
-    for row in fs_rows:
+
+    def check_fs_row(row):
+        nonlocal fs_max_cl, fs_max_ne
         if row["max_closure_err"] > 1e-13 or row["max_norm_err"] > 1e-14:
-            fail("fixed_scale manifold error too large: %s N=%d" % (row["group"], row["N"]))
+            fail("fixed_scale manifold error too large: %s N=%d nsub=%d" % (
+                row["group"], row["N"], row["nsub"]))
         fs_max_cl = max(fs_max_cl, row["max_closure_err"])
         fs_max_ne = max(fs_max_ne, row["max_norm_err"])
-        stag = "033" if row["s"] < 0.5 else ("067" if row["s"] < 0.8 else ("1" if row["s"] < 1.5 else "2"))
-        key = (row["group"], row["N"], stag)
-        fs_map[key] = row
         pk0 = row["pk0"]
         Nk = row["Nk"]
         k_lo = row["k_lo"]
         k_hi = row["k_hi"]
         for t in row["targets"]:
             if not (t["ex_lo"] >= t["f_ex"] >= t["ex_hi"]):
-                fail("fixed_scale target bracket invalid: %r" % (key,))
+                fail("fixed_scale target bracket invalid: %s N=%d" % (row["group"], row["N"]))
             w_exp = (t["f_ex"] - t["ex_lo"]) / (t["ex_hi"] - t["ex_lo"])
             if abs(w_exp - t["w"]) > 1e-5:
-                fail("fixed_scale weight mismatch: %r %.6f vs %.6f" % (key, w_exp, t["w"]))
+                fail("fixed_scale weight mismatch: %s N=%d %.6f vs %.6f" % (
+                    row["group"], row["N"], w_exp, t["w"]))
             sl_lo = fit_slope_py(t["pk_lo"], k_lo, k_hi, skip_mod=Nk, ref0=pk0)
             sl_hi = fit_slope_py(t["pk_hi"], k_lo, k_hi, skip_mod=Nk, ref0=pk0)
             sl_re = sl_lo + t["w"] * (sl_hi - sl_lo)
             if abs(sl_re - t["spec_slope_fixed"]) > 1e-4:
-                fail("fixed_scale slope recompute mismatch: %r %.6f vs %.6f" % (
-                    key, sl_re, t["spec_slope_fixed"]))
+                fail("fixed_scale slope recompute mismatch: %s N=%d nsub=%d %.6f vs %.6f" % (
+                    row["group"], row["N"], row["nsub"], sl_re, t["spec_slope_fixed"]))
+            def kcut_of(pkt, idx_t):
+                if idx_t == 0:
+                    return float(row["N"] // 2)
+                for k in range(2, len(pk0)):
+                    if k % Nk == 0 or pk0[k] <= 1e-10:
+                        continue
+                    if pkt[k] / pk0[k] < math.exp(-1.0):
+                        return float(k)
+                return float(len(pk0) - 1)
+            kc_re = kcut_of(t["pk_lo"], t["idx_lo"]) + t["w"] * (
+                kcut_of(t["pk_hi"], t["idx_lo"] + 1) - kcut_of(t["pk_lo"], t["idx_lo"]))
+            if abs(kc_re - t["k_cut"]) > 1e-4:
+                fail("fixed_scale k_cut recompute mismatch: %s N=%d nsub=%d %.6f vs %.6f" % (
+                    row["group"], row["N"], row["nsub"], kc_re, t["k_cut"]))
             if row["has_cusps"]:
                 if len(t["km_frac_fixed"]) != len(row["p_threshs"]):
                     fail("fixed_scale km_frac_fixed length mismatch")
@@ -408,10 +457,42 @@ def verify_all(data_dir):
                     if not (0.0 <= fv <= 1.0):
                         fail("fixed_scale km_frac_fixed out of [0,1]: %r" % (fv,))
 
+    def stag_of(s):
+        return "033" if s < 0.5 else ("067" if s < 0.8 else ("1" if s < 1.5 else "2"))
+
+    for row in fs_rows:
+        check_fs_row(row)
+        fs_map[(row["group"], row["N"], stag_of(row["s"]))] = row
+    fs_sub_map = {}
+    for row in fs_sub:
+        check_fs_row(row)
+        fs_sub_map[(row["group"], row["N"], stag_of(row["s"]), row["nsub"])] = row
+    for row in fs_bulk:
+        check_fs_row(row)
+
     def fs_tgt(grp, N, stag, fex):
         return next(t for t in fs_map[(grp, N, stag)]["targets"] if math.isclose(t["f_ex"], fex))
 
-    # Nk=8, f_ex=0.75, s=1/3: fixed P>=32 converges while legacy v025 drops sharply
+    def sub_tgt(grp, N, stag, nsub, fex):
+        return next(t for t in fs_sub_map[(grp, N, stag, nsub)]["targets"] if math.isclose(t["f_ex"], fex))
+
+    # Substep convergence checks at N=1024, f_ex=0.75 (last doubling < 0.5% slope, < 0.25% max|p'|)
+    for grp, stag, n_prev, n_last in (
+        ("sub_nk8_N1024", "033", 16, 64),
+        ("sub_nk8_N1024", "2", 128, 256),
+        ("sub_nk16_N1024", "033", 16, 64),
+        ("sub_nk16_N1024", "067", 64, 128),
+        ("sub_nk16_N1024", "1", 64, 128),
+        ("sub_nk16_N1024", "2", 128, 256),
+    ):
+        tp = sub_tgt(grp, 1024, stag, n_prev, 0.75)
+        tl = sub_tgt(grp, 1024, stag, n_last, 0.75)
+        dsl = abs(tl["spec_slope_fixed"] - tp["spec_slope_fixed"]) / abs(tl["spec_slope_fixed"])
+        dmp = abs(tl["max_p_prime"] - tp["max_p_prime"]) / tl["max_p_prime"]
+        if dsl > 0.005 or dmp > 0.0025:
+            fail("substep convergence failed for %s s=%s: dsl=%.4f dmp=%.4f" % (grp, stag, dsl, dmp))
+
+    # Nk=8, f_ex=0.75: step-converged N-convergence
     km8_fix = [fs_tgt("nk8_conv", N, "033", 0.75)["km_frac_fixed"][2] for N in (128, 256, 512)]
     km8_v25 = [fs_tgt("nk8_conv", N, "033", 0.75)["km_frac_v025"] for N in (128, 256, 512)]
     if (max(km8_fix) - min(km8_fix)) > 0.03:
@@ -419,15 +500,18 @@ def verify_all(data_dir):
     if not (km8_v25[0] > km8_v25[1] > km8_v25[2] and (km8_v25[0] - km8_v25[2]) > 0.40):
         fail("nk8 legacy v025 failed expected collapse: %r" % (km8_v25,))
     sl8_033 = [fs_tgt("nk8_conv", N, "033", 0.75)["spec_slope_fixed"] for N in (256, 512, 1024, 2048)]
-    sl8_2 = [fs_tgt("nk8_conv", N, "2", 0.75)["spec_slope_fixed"] for N in (256, 512, 1024)]
-    if (max(sl8_033) - min(sl8_033)) > 0.05 or (max(sl8_2) - min(sl8_2)) > 0.15:
+    sl8_2 = [fs_tgt("nk8_conv", N, "2", 0.75)["spec_slope_fixed"] for N in (256, 512, 1024, 2048)]
+    if (max(sl8_033) - min(sl8_033)) > 0.05 or (max(sl8_2) - min(sl8_2)) > 0.05:
         fail("nk8 fixed-k slope failed convergence: s033=%r s2=%r" % (sl8_033, sl8_2))
     mp8_033 = [fs_tgt("nk8_conv", N, "033", 0.75)["max_p_prime"] for N in (128, 256, 512, 1024, 2048)]
-    mp8_2 = fs_tgt("nk8_conv", 1024, "2", 0.75)["max_p_prime"]
+    mp8_2 = fs_tgt("nk8_conv", 2048, "2", 0.75)["max_p_prime"]
+    mp8_2_1024 = fs_tgt("nk8_conv", 1024, "2", 0.75)["max_p_prime"]
     if abs(mp8_033[-1] - mp8_033[-2]) / mp8_033[-2] > 0.03:
         fail("nk8 s=1/3 max|p'| did not plateau by N=2048: %r" % (mp8_033,))
+    if abs(mp8_2 - mp8_2_1024) / mp8_2_1024 > 0.002:
+        fail("nk8 s=2 max|p'| failed N=1024->2048 convergence: %.4f vs %.4f" % (mp8_2_1024, mp8_2))
 
-    # Nk=16, f_ex=0.75, s=1/3: fixed P>=64 converges, legacy v025 collapses, max|p'| still rises
+    # Nk=16, f_ex=0.75: step-converged N-convergence
     km16_fix = [fs_tgt("nk16_conv", N, "033", 0.75)["km_frac_fixed"][2] for N in (128, 256, 512)]
     km16_v25 = [fs_tgt("nk16_conv", N, "033", 0.75)["km_frac_v025"] for N in (128, 256, 512)]
     if (max(km16_fix) - min(km16_fix)) > 0.05:
@@ -435,11 +519,24 @@ def verify_all(data_dir):
     if not (km16_v25[0] > km16_v25[1] > km16_v25[2] and (km16_v25[0] - km16_v25[2]) > 0.40):
         fail("nk16 legacy v025 failed expected collapse: %r" % (km16_v25,))
     sl16_033 = [fs_tgt("nk16_conv", N, "033", 0.75)["spec_slope_fixed"] for N in (256, 512, 1024, 2048)]
-    sl16_2 = [fs_tgt("nk16_conv", N, "2", 0.75)["spec_slope_fixed"] for N in (256, 512, 1024)]
+    sl16_2 = [fs_tgt("nk16_conv", N, "2", 0.75)["spec_slope_fixed"] for N in (256, 512, 1024, 2048)]
+    if (max(sl16_2) - min(sl16_2)) > 0.15:
+        fail("nk16 s=2 slope failed convergence: %r" % (sl16_2,))
     mp16_033 = [fs_tgt("nk16_conv", N, "033", 0.75)["max_p_prime"] for N in (128, 256, 512, 1024, 2048)]
-    mp16_2 = fs_tgt("nk16_conv", 1024, "2", 0.75)["max_p_prime"]
+    mp16_2 = fs_tgt("nk16_conv", 2048, "2", 0.75)["max_p_prime"]
+    mp16_2_1024 = fs_tgt("nk16_conv", 1024, "2", 0.75)["max_p_prime"]
     if not all(mp16_033[i] < mp16_033[i + 1] for i in range(len(mp16_033) - 1)):
         fail("nk16 s=1/3 max|p'| expected monotonic growth across N=128..2048: %r" % (mp16_033,))
+    if abs(mp16_2 - mp16_2_1024) / mp16_2_1024 > 0.002:
+        fail("nk16 s=2 max|p'| failed N=1024->2048 convergence: %.4f vs %.4f" % (mp16_2_1024, mp16_2))
+    mp16_033_f50 = fs_tgt("nk16_conv", 2048, "033", 0.50)["max_p_prime"]
+    mp16_2_f50 = fs_tgt("nk16_conv", 2048, "2", 0.50)["max_p_prime"]
+    km8_2_p32 = [fs_tgt("nk8_conv", N, "2", 0.75)["km_frac_fixed"][2] for N in (128, 256, 512)]
+    km16_2_p64 = [fs_tgt("nk16_conv", N, "2", 0.75)["km_frac_fixed"][2] for N in (128, 256, 512)]
+    sl16_067_1024 = fs_tgt("nk16_conv", 1024, "067", 0.75)["spec_slope_fixed"]
+    sl16_1_1024 = fs_tgt("nk16_conv", 1024, "1", 0.75)["spec_slope_fixed"]
+    mp16_067_1024 = fs_tgt("nk16_conv", 1024, "067", 0.75)["max_p_prime"]
+    mp16_1_1024 = fs_tgt("nk16_conv", 1024, "1", 0.75)["max_p_prime"]
 
     # 7. Self-intersection & GW spectrum evolution checks (idealized loops, reconnection ignored)
     if len(sigw["self_intersection"]) != 20 or len(sigw["gw_evolution"]) != 14:
@@ -469,6 +566,24 @@ def verify_all(data_dir):
         if abs(sl_re - row["gw_slope_8_32"]) > 1e-4:
             fail("si_gw slope mismatch: %.6f vs %.6f" % (sl_re, row["gw_slope_8_32"]))
 
+    # 7b. si_gw step-size check (mult=1 vs mult=4)
+    sg_rows = sgchk["gw_check"]
+    if len(sg_rows) != 24:
+        fail("expected 24 rows in sigw_step_check.json, got %d" % len(sg_rows))
+    sg_map = {}
+    sg_max_gerr = 0.0
+    for row in sg_rows:
+        if row["max_closure_err"] > 1e-13 or row["gw_max_gauge_err"] > 1e-13:
+            fail("sigw_step_check invariant failed: %r" % (row,))
+        sg_max_gerr = max(sg_max_gerr, row["gw_max_gauge_err"])
+        sg_map[(row["Nk"], stag_of(row["s"]), row["target_ex_tv"], row["mult"])] = row
+    sg_max_tot_rel = max(
+        abs(sg_map[(k, st, fex, 4)]["gw_total_1_32"] / sg_map[(k, st, fex, 1)]["gw_total_1_32"] - 1.0)
+        for (k, st, fex, m) in sg_map if m == 1
+    )
+    if sg_max_tot_rel > 0.025:
+        fail("sigw_step_check total Gamma shifted >2.5%%: %.4f" % sg_max_tot_rel)
+
     return {
         "solve_cpp_md5": md5_s,
         "solve_cpp_sha256": sha_s,
@@ -493,20 +608,34 @@ def verify_all(data_dir):
         "legacy_nk8_v025_km": leg_km8,
         "conv_nk8_s033_fex050_ks_spread": max(conv_ks) - min(conv_ks),
         "fs_rows": len(fs_rows),
+        "fs_sub_rows": len(fs_sub),
+        "fs_bulk_rows": len(fs_bulk),
         "fs_max_closure_err": fs_max_cl,
         "fs_max_norm_err": fs_max_ne,
         "fs_nk8_fex075_km_p32": km8_fix,
+        "fs_nk8_fex075_km_p32_s2": km8_2_p32,
         "fs_nk8_fex075_km_v025": km8_v25,
         "fs_nk8_fex075_sl033_2048": sl8_033[-1],
-        "fs_nk8_fex075_sl2_1024": sl8_2[-1],
+        "fs_nk8_fex075_sl2_2048": sl8_2[-1],
         "fs_nk8_fex075_mp033_2048": mp8_033[-1],
-        "fs_nk8_fex075_mp2_1024": mp8_2,
+        "fs_nk8_fex075_mp2_2048": mp8_2,
         "fs_nk16_fex075_km_p64": km16_fix,
+        "fs_nk16_fex075_km_p64_s2": km16_2_p64,
         "fs_nk16_fex075_km_v025": km16_v25,
         "fs_nk16_fex075_sl033_2048": sl16_033[-1],
-        "fs_nk16_fex075_sl2_1024": sl16_2[-1],
+        "fs_nk16_fex075_sl067_1024": sl16_067_1024,
+        "fs_nk16_fex075_sl1_1024": sl16_1_1024,
+        "fs_nk16_fex075_sl2_2048": sl16_2[-1],
         "fs_nk16_fex075_mp033_2048": mp16_033[-1],
-        "fs_nk16_fex075_mp2_1024": mp16_2,
+        "fs_nk16_fex075_mp067_1024": mp16_067_1024,
+        "fs_nk16_fex075_mp1_1024": mp16_1_1024,
+        "fs_nk16_fex075_mp2_2048": mp16_2,
+        "fs_nk16_fex050_mp033_2048": mp16_033_f50,
+        "fs_nk16_fex050_mp2_2048": mp16_2_f50,
+        "cm0_mc_n8_excess": cm0_by_n[8]["rel_excess"],
+        "cm0_mc_n16_excess": cm0_by_n[16]["rel_excess"],
+        "sgchk_max_tot_rel": sg_max_tot_rel,
+        "sgchk_max_gauge_err": sg_max_gerr,
         "init_si_64_4": init_si[(64, 4)],
         "init_si_64_8": init_si[(64, 8)],
         "init_si_64_16": init_si[(64, 16)],
@@ -552,6 +681,14 @@ def run_tamper_tests(base_data_dir):
         lambda o: o["rows"][0].__setitem__("max_closure_err", 1e-8))
     add("fixed_scale_slope_mismatch", "fixed_scale_conv.json.gz",
         lambda o: o["rows"][0]["targets"][0].__setitem__("spec_slope_fixed", -9.99))
+    add("cm0_mc_excess_corrupt", "cm0_mc.json.gz",
+        lambda o: o["rows"][2].__setitem__("rel_excess", 0.5))
+    add("fixed_scale_substep_slope_corrupt", "fixed_scale_conv.json.gz",
+        lambda o: o["substep_conv"][0]["targets"][0].__setitem__("spec_slope_fixed", -9.99))
+    add("fixed_scale_bulk_closure_exceed", "fixed_scale_conv.json.gz",
+        lambda o: o["bulk_step_check"][0].__setitem__("max_closure_err", 1e-8))
+    add("sigw_check_gauge_exceed", "sigw_step_check.json.gz",
+        lambda o: o["gw_check"][0].__setitem__("gw_max_gauge_err", 1e-8))
 
     passed = 0
     for name, fname, mutate in specs:
@@ -587,7 +724,8 @@ def main():
     print("archive_realized: %d/%d (failed=%d)" % (stats["archive_realized"], stats["archive_realized"], stats["archive_failed"]))
     print("cuspFraction_SO3_null: grand_mean=%.6f max_abs_z=%.3f sum_z2=%.2f (160 cells)" % (
         stats["cf_mean_grand"], stats["cf_max_abs_z"], stats["cf_sum_z2"]))
-    print("cuspMismatch_t0_order_stat_max_abs_z: %.3f" % stats["cm0_max_abs_z"])
+    print("cuspMismatch_t0_vs_mc_max_abs_z: %.3f (mc excess vs 4/(n^2+4): n8=%+.2f%% n16=%+.2f%%)" % (
+        stats["cm0_max_abs_z"], 100.0 * stats["cm0_mc_n8_excess"], 100.0 * stats["cm0_mc_n16_excess"]))
     print("case4_r19_within_1pct_gc: %.4f" % stats["c4_within_1pct_gc"])
     print("alpha0018_r19_n_spread: %.5f" % stats["r19_a0018_spread"])
     print("archive_compat_max_err: %.3e" % stats["archive_compat_max_err"])
@@ -599,20 +737,31 @@ def main():
         stats["evo_runs"], stats["evo_max_closure_err"], stats["evo_max_norm_err"]))
     print("legacy_nk8_fex075_v025_km (N=128,256,512): %.3f -> %.3f -> %.3f" % tuple(stats["legacy_nk8_v025_km"]))
     print("conv_nk8_s033_fex050_ks_spread: %.4f" % stats["conv_nk8_s033_fex050_ks_spread"])
-    print("fixed_scale_conv: %d rows, max_closure_err=%.3e, max_norm_err=%.3e" % (
-        stats["fs_rows"], stats["fs_max_closure_err"], stats["fs_max_norm_err"]))
-    print("fs_nk8_fex075_s033_km_p32 (N=128,256,512): %.3f, %.3f, %.3f (v025: %.3f -> %.3f -> %.3f)" % (
+    print("fixed_scale_conv: %d rows + %d substep_conv + %d bulk_step_check, max_closure_err=%.3e, max_norm_err=%.3e" % (
+        stats["fs_rows"], stats["fs_sub_rows"], stats["fs_bulk_rows"], stats["fs_max_closure_err"], stats["fs_max_norm_err"]))
+    print("fs_nk8_fex075_s033_km_p32 (N=128,256,512): %.3f, %.3f, %.3f (v025: %.3f -> %.3f -> %.3f; s2 P>=32: %.3f, %.3f, %.3f)" % (
         stats["fs_nk8_fex075_km_p32"][0], stats["fs_nk8_fex075_km_p32"][1], stats["fs_nk8_fex075_km_p32"][2],
-        stats["fs_nk8_fex075_km_v025"][0], stats["fs_nk8_fex075_km_v025"][1], stats["fs_nk8_fex075_km_v025"][2]))
-    print("fs_nk8_fex075_sl(4..24): s033=%.2f (N=2048), s2=%.2f (N=1024); max|p'|: %.2f vs %.2f" % (
-        stats["fs_nk8_fex075_sl033_2048"], stats["fs_nk8_fex075_sl2_1024"],
-        stats["fs_nk8_fex075_mp033_2048"], stats["fs_nk8_fex075_mp2_1024"]))
-    print("fs_nk16_fex075_s033_km_p64 (N=128,256,512): %.3f, %.3f, %.3f (v025: %.3f -> %.3f -> %.3f)" % (
+        stats["fs_nk8_fex075_km_v025"][0], stats["fs_nk8_fex075_km_v025"][1], stats["fs_nk8_fex075_km_v025"][2],
+        stats["fs_nk8_fex075_km_p32_s2"][0], stats["fs_nk8_fex075_km_p32_s2"][1], stats["fs_nk8_fex075_km_p32_s2"][2]))
+    print("fs_nk8_fex075_sl(4..24)_step_conv: s033=%.2f, s2=%.2f; max|p'|(N=2048): %.2f vs %.2f (%.2fx)" % (
+        stats["fs_nk8_fex075_sl033_2048"], stats["fs_nk8_fex075_sl2_2048"],
+        stats["fs_nk8_fex075_mp033_2048"], stats["fs_nk8_fex075_mp2_2048"],
+        stats["fs_nk8_fex075_mp033_2048"] / stats["fs_nk8_fex075_mp2_2048"]))
+    print("fs_nk16_fex075_s033_km_p64 (N=128,256,512): %.3f, %.3f, %.3f (v025: %.3f -> %.3f -> %.3f; s2 P>=64: %.3f, %.3f, %.3f)" % (
         stats["fs_nk16_fex075_km_p64"][0], stats["fs_nk16_fex075_km_p64"][1], stats["fs_nk16_fex075_km_p64"][2],
-        stats["fs_nk16_fex075_km_v025"][0], stats["fs_nk16_fex075_km_v025"][1], stats["fs_nk16_fex075_km_v025"][2]))
-    print("fs_nk16_fex075_sl(8..48): s033=%.2f (N=2048), s2=%.2f (N=1024); max|p'|(under-res s033): %.2f vs %.2f" % (
-        stats["fs_nk16_fex075_sl033_2048"], stats["fs_nk16_fex075_sl2_1024"],
-        stats["fs_nk16_fex075_mp033_2048"], stats["fs_nk16_fex075_mp2_1024"]))
+        stats["fs_nk16_fex075_km_v025"][0], stats["fs_nk16_fex075_km_v025"][1], stats["fs_nk16_fex075_km_v025"][2],
+        stats["fs_nk16_fex075_km_p64_s2"][0], stats["fs_nk16_fex075_km_p64_s2"][1], stats["fs_nk16_fex075_km_p64_s2"][2]))
+    print("fs_nk16_fex075_sl(8..48)_step_conv: s033=%.2f, s067=%.2f, s1=%.2f, s2=%.2f; max|p'|: %.2f(under-res)/ %.2f/ %.2f/ %.2f (%.2fx)" % (
+        stats["fs_nk16_fex075_sl033_2048"], stats["fs_nk16_fex075_sl067_1024"],
+        stats["fs_nk16_fex075_sl1_1024"], stats["fs_nk16_fex075_sl2_2048"],
+        stats["fs_nk16_fex075_mp033_2048"], stats["fs_nk16_fex075_mp067_1024"],
+        stats["fs_nk16_fex075_mp1_1024"], stats["fs_nk16_fex075_mp2_2048"],
+        stats["fs_nk16_fex075_mp033_2048"] / stats["fs_nk16_fex075_mp2_2048"]))
+    print("fs_nk16_fex050_mp(N=2048)_step_conv: s033=%.2f vs s2=%.2f (%.2fx)" % (
+        stats["fs_nk16_fex050_mp033_2048"], stats["fs_nk16_fex050_mp2_2048"],
+        stats["fs_nk16_fex050_mp033_2048"] / stats["fs_nk16_fex050_mp2_2048"]))
+    print("sigw_step_check (mult=1 vs 4): max_total_gamma_rel=%.2f%%, max_gauge_err=%.3e" % (
+        100.0 * stats["sgchk_max_tot_rel"], stats["sgchk_max_gauge_err"]))
     print("init_si_counts (idealized, no reconnection): Nk4_N64=%d/%d Nk8_N64=%d/%d Nk16_N64=%d/%d Nk8_N128=%d/%d" % (
         stats["init_si_64_4"][0], stats["init_si_64_4"][1],
         stats["init_si_64_8"][0], stats["init_si_64_8"][1],
